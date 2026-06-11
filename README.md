@@ -39,7 +39,7 @@ Unfortunately, it works much better in a native gamescope session than nested in
 
 Oh yeah, you should also customize the shader for your particular display and use case, since the defaults assume you have a 240 Hz LCD and want to simulate 60 Hz output with a top-to-bottom scan, though it should auto-detect your refresh rate and the setting is just a fallback. OLED vs LCD isn't automatically checked, though, so if you have an OLED you want to select it by customizing `DisplayType` or setting `RuntimeLCDAntiRetention` to false.
 
-Should also set your display to fixed refresh mode if you have variable refresh rate, since refresh timing is very strict here. I've heard that variable refresh rate is theoretically possible for this algorithm, but this version doesn't support it.
+You should also set your display to fixed refresh mode if you have variable refresh rate, since refresh timing is very strict here. I've heard that variable refresh rate is theoretically possible for this algorithm, but this version doesn't support it.
 
 What else, uhh, here's a split screen option for demoing it so you can see the difference, and you can adjust the trade-off between brightness and motion clarity with `RuntimeGainVsBlur`. You can also choose between top-to-bottom refresh (default), bottom-to-top refresh, left-to-right refresh, right-to-left refresh, or global refresh with `ScanDirection`. Left and right are probably only useful if you use your display in portrait mode. Oh yeah, there's also a slow motion mode controlled by `RuntimeFpsDivisor` so you can see how it works or debug issues.
 
