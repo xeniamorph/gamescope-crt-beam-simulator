@@ -1,0 +1,36 @@
+From bfbe3038fb7a127dea8f81d2fd888b60c0451829 Mon Sep 17 00:00:00 2001
+From: Xenia <earfluffy@gmail.com>
+Date: Wed, 10 Jun 2026 16:33:04 -0700
+Subject: [PATCH 2/2] reshade: Restore gamescope_always_paint handling
+
+The flag (added in f873ec7) lost its consumer in the multi-connector
+refactor (d75b122), making it a no-op. Fold it back into bForceSyncFlip
+alongside the other forced-sync-repaint cases, so opted-in effects (eg.
+refresh-cycle CRT/BFI shaders) repaint every vblank with a synchronous
+flip even when app content is static.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+---
+ src/steamcompmgr.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index b64d459..8456a9d 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -9003,7 +9003,11 @@ steamcompmgr_main(int argc, char **argv)
+ 			// A false vblank value means bShouldPaint will resolve to false below, effectively ignoring this flag and losing any request
+ 			// to force a repaint. Don't clear g_bForceRepaint unless vblank is true.
+ 			const bool bForceRepaint = vblank && g_bForceRepaint.exchange(false);
+-			const bool bForceSyncFlip = bForceRepaint || is_fading_out();
++			// gamescope_always_paint effects (eg. refresh-cycle CRT/BFI shaders) repaint
++			// every vblank on a fixed cadence, so treat them as another forced-sync-flip
++			// case alongside fade-out and force-repaint.
++			const bool bReshadeAlwaysPaint = g_pLastReshadeEffect && ( g_pLastReshadeEffect->flags() & ReshadeEffectFlag::AlwaysScanout );
++			const bool bForceSyncFlip = bForceRepaint || is_fading_out() || bReshadeAlwaysPaint;
+ 
+ 			// If we are compositing, always force sync flips because we currently wait
+ 			// for composition to finish before submitting.
+-- 
+2.54.0
+

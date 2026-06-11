@@ -1,0 +1,52 @@
+XFrom 6f92343e755e54a09b22787283caba0a96772d16 Mon Sep 17 00:00:00 2001
+From: Xenia <earfluffy@gmail.com>
+Date: Wed, 10 Jun 2026 16:33:04 -0700
+Subject: [PATCH 1/2] reshade: Persist effect textures across frames
+
+ReShade textures persist by default; a render target is cleared only
+when its pass sets ClearRenderTargets (default false), which we already
+honour via per-pass loadOp. The per-frame discard loop overrode that and
+broke any feedback effect (motion blur, accumulation, CRT/BFI history).
+Discard only m_rt, which is fully redrawn each frame.
+
+Graphics-pass scope; compute/storage textures still discard in
+prepareDestImage.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+---
+ src/reshade_effect_manager.cpp | 19 ++++++++++---------
+ 1 file changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/src/reshade_effect_manager.cpp b/src/reshade_effect_manager.cpp
+index 959a973..aa594eb 100644
+--- a/src/reshade_effect_manager.cpp
++++ b/src/reshade_effect_manager.cpp
+@@ -1763,15 +1763,16 @@ uint64_t ReshadeEffectPipeline::execute(gamescope::Rc<CVulkanTexture> inImage, g
+     device->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, std::size(m_descriptorSets), m_descriptorSets, 0, nullptr);
+     device->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, std::size(m_descriptorSets), m_descriptorSets, 0, nullptr);
+ 
+-    for (size_t i = 0; i < m_textures.size(); i++)
+-    {
+-        auto& tex = m_textures[i];
+-        auto& texInfo = m_module->textures[i];
+-
+-        if (tex && (texInfo.storage_access || texInfo.render_target))
+-            m_cmdBuffer->discardImage(tex.get());
+-    }
+-
++    // ReShade textures keep their contents across frames; a render target is only
++    // cleared when a pass opts in via ClearRenderTargets (which defaults to false),
++    // and the runtime never discards textures between frames otherwise. That
++    // persistence is what feedback effects rely on, eg. motion blur, temporal AA,
++    // frame accumulation, or CRT/BFI refresh-cycle simulators.
++    //
++    // We already honour ClearRenderTargets per pass via loadOp below, so discarding
++    // them here too would override it and throw the previous frame away. They're
++    // cleared once at creation and left in GENERAL each frame, so keeping them is
++    // safe. Only m_rt is fully redrawn each frame, so discard just that one.
+     if (m_rt)
+         m_cmdBuffer->discardImage(m_rt.get());
+ 
+-- 
+2.54.0
+
