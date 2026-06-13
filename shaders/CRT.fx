@@ -24,6 +24,17 @@
 
 #include "ReShade.fxh"
 
+// gamescope HDR-output contract (set by the gamescope reshade host). When 1, the
+// effect's render target is fp16 and the output must be scRGB-linear (1.0 = 80
+// nits) instead of sRGB-encoded - this is what avoids the 8-bit per-subframe
+// quantization seams. Fallbacks let the shader still compile standalone.
+#ifndef GAMESCOPE_RESHADE_HDR_OUTPUT
+#define GAMESCOPE_RESHADE_HDR_OUTPUT 0
+#endif
+#ifndef GAMESCOPE_SDR_ON_HDR_NITS
+#define GAMESCOPE_SDR_ON_HDR_NITS 203.0
+#endif
+
 //------------------------------------------------------------------------------
 // Display configuration
 
@@ -81,6 +92,11 @@ uniform float RuntimeGainVsBlur <
     ui_tooltip = "Lower = less motion blur, dimmer. ~0.7 for 240Hz+, ~0.5 for 120Hz.";
 > = 0.7;
 
+uniform bool UniformBeamLength <
+    ui_label = "Uniform Beam Length (reduce color fringe)";
+    ui_tooltip = "Off: each channel's beam length tracks its own brightness (most accurate, but leaves a faint R/G/B fringe at scanline seams on colored content). On: all channels share one length driven by the brightest channel, removing the fringe at some cost to per-channel motion clarity.";
+> = false;
+
 uniform float RuntimeFpsDivisor <
     ui_type = "drag"; ui_min = 0.01; ui_max = 1.0; ui_step = 0.01;
     ui_label = "FPS Divisor (slow-mo / debug)";
@@ -107,6 +123,17 @@ uniform float RuntimePosOffset <
     ui_label = "Raster Position Offset";
     ui_tooltip = "Shifts the beam phase (0..1 = one screen height).";
 > = 0.0;
+
+uniform bool EnableDither <
+    ui_label = "Dithering";
+    ui_tooltip = "Temporal dither to mask the 8-bit output-quantization seams that the rolling scan leaves at refresh-cycle boundaries.";
+> = false;
+
+uniform float DitherStrength <
+    ui_type = "drag"; ui_min = 0.0; ui_max = 8.0; ui_step = 0.5;
+    ui_label = "Dither Strength";
+    ui_tooltip = "SDR: amplitude in output LSBs (1.0 = +/-0.5 LSB). HDR: relative per-channel amplitude. Higher hides residual banding/fringing but adds noise.";
+> = 1.0;
 
 uniform int ScanDirection <
     ui_type = "combo";
@@ -263,18 +290,49 @@ float3 GetPixelFromOrigFrame(float2 uv, float getFromHz, float currentHz)
 // CRT rolling-scan + per-pixel BFI, from the reference. Brighter pixels spread
 // their light over more of the cycle (variable MPRT / phosphor-fade behaviour).
 
-// Overlap of one channel's three trailing cycles with the lit beam window.
+// Overlap of one trailing cycle's lit interval [start, start+len] with the beam's
+// lit window [fStart, fEnd]. The +/-framesPerHz on the three cycles' starts tile
+// the windows; the +fph on the current cycle fixes the top-edge seam.
+float BeamOverlap(float start, float len, float fStart, float fEnd)
+{
+    return max(0.0, min(start + len, fEnd) - max(start, fStart));
+}
+
+// Per-channel beam: each channel's lit-interval LENGTH is its own linear value,
+// so brighter channels stay lit longer (variable MPRT, Timothy Lottes). Most
+// faithful, but the three channels' window edges land at slightly different
+// scanline positions -> faint color fringe at cycle seams on colored content.
 float BeamChannel(float Lprev2, float Lprev1, float Lcurr,
                   float tubeFrame, float fStart, float fEnd, float framesPerHz)
 {
-    float sP2 = tubeFrame - framesPerHz, eP2 = sP2 + Lprev2;
-    float sP1 = tubeFrame,               eP1 = sP1 + Lprev1;
-    float sC  = tubeFrame + framesPerHz, eC  = sC  + Lcurr;   // +fph fixes the top-edge seam
+    return BeamOverlap(tubeFrame - framesPerHz, Lprev2, fStart, fEnd)
+         + BeamOverlap(tubeFrame,               Lprev1, fStart, fEnd)
+         + BeamOverlap(tubeFrame + framesPerHz, Lcurr,  fStart, fEnd);
+}
 
-    float oP2 = max(0.0, min(eP2, fEnd) - max(sP2, fStart));
-    float oP1 = max(0.0, min(eP1, fEnd) - max(sP1, fStart));
-    float oC  = max(0.0, min(eC,  fEnd) - max(sC,  fStart));
-    return oP2 + oP1 + oC;
+// Uniform beam: all three channels of a cycle share ONE lit-interval length,
+// driven by that cycle's brightest channel; dimmer channels are amplitude-dimmed
+// within the same window. The R/G/B window edges then coincide, removing the
+// per-channel color fringe -- the seam becomes a plain luminance edge. Cost is
+// per-channel motion clarity (a dim channel is blurred over the bright channel's
+// longer window). Integrated per-cycle brightness is unchanged: amplitude
+// (v/max) times length (max*scale) = v*scale, same as per-channel mode.
+float3 BeamUniform(float3 prev2, float3 prev1, float3 curr,
+                   float tubeFrame, float fStart, float fEnd, float framesPerHz, float scale)
+{
+    float mP2 = max(max(prev2.r, prev2.g), prev2.b);
+    float mP1 = max(max(prev1.r, prev1.g), prev1.b);
+    float mC  = max(max(curr.r,  curr.g),  curr.b);
+
+    float oP2 = BeamOverlap(tubeFrame - framesPerHz, mP2 * scale, fStart, fEnd);
+    float oP1 = BeamOverlap(tubeFrame,               mP1 * scale, fStart, fEnd);
+    float oC  = BeamOverlap(tubeFrame + framesPerHz, mC  * scale, fStart, fEnd);
+
+    float3 aP2 = mP2 > 0.0 ? prev2 / mP2 : float3(0.0, 0.0, 0.0);
+    float3 aP1 = mP1 > 0.0 ? prev1 / mP1 : float3(0.0, 0.0, 0.0);
+    float3 aC  = mC  > 0.0 ? curr  / mC  : float3(0.0, 0.0, 0.0);
+
+    return aP2 * oP2 + aP1 * oP1 + aC * oC;
 }
 
 float3 GetPixelFromSimulatedCRT(float2 uv, float crtRasterPos, float crtHzCounter, float framesPerHz)
@@ -286,21 +344,66 @@ float3 GetPixelFromSimulatedCRT(float2 uv, float crtRasterPos, float crtHzCounte
     // Per-channel "photon budget": lit interval length scales with framesPerHz so
     // the per-cycle time average integrates back to ~gain * original.
     float scale = framesPerHz * RuntimeGainVsBlur;
-    float3 cP2 = prev2 * scale, cP1 = prev1 * scale, cC = curr * scale;
 
     float tubeFrame = GetTubePos(uv) * framesPerHz;
     float fStart    = crtRasterPos * framesPerHz;
     float fEnd      = fStart + 1.0;
 
     float3 result;
-    result.r = BeamChannel(cP2.r, cP1.r, cC.r, tubeFrame, fStart, fEnd, framesPerHz);
-    result.g = BeamChannel(cP2.g, cP1.g, cC.g, tubeFrame, fStart, fEnd, framesPerHz);
-    result.b = BeamChannel(cP2.b, cP1.b, cC.b, tubeFrame, fStart, fEnd, framesPerHz);
-    return Linear2Srgb(result);
+    if (UniformBeamLength)
+    {
+        result = BeamUniform(prev2, prev1, curr, tubeFrame, fStart, fEnd, framesPerHz, scale);
+    }
+    else
+    {
+        float3 cP2 = prev2 * scale, cP1 = prev1 * scale, cC = curr * scale;
+        result.r = BeamChannel(cP2.r, cP1.r, cC.r, tubeFrame, fStart, fEnd, framesPerHz);
+        result.g = BeamChannel(cP2.g, cP1.g, cC.g, tubeFrame, fStart, fEnd, framesPerHz);
+        result.b = BeamChannel(cP2.b, cP1.b, cC.b, tubeFrame, fStart, fEnd, framesPerHz);
+    }
+#if GAMESCOPE_RESHADE_HDR_OUTPUT
+    return result;              // linear; the pixel shader scales to nits (scRGB)
+#else
+    return Linear2Srgb(result); // SDR path: unchanged
+#endif
 }
 
 //------------------------------------------------------------------------------
 // Main pass
+
+// Temporal ordered dither, ~±0.5 LSB, animated per frame (interleaved gradient
+// noise + a golden-ratio time offset). gamescope's reshade output inherits the
+// app layer's format, which is 8-bit for SDR (rendervulkan.cpp ~4006-4018). The
+// rolling scan splits each scanline's photon budget unevenly across the cycle's
+// frames, so cycle-boundary scanlines quantize to 8-bit differently than the
+// rest, leaving faint static seams. Spreading the quantization error spatially
+// and across the cycle's sub-frames hides them. Mitigation only; the real fix is
+// a higher-bit-depth composite, which is gamescope-side.
+float DitherLSB(float2 vpos)
+{
+    if (!EnableDither || DitherStrength <= 0.0)
+        return 0.0;
+    float2 p = vpos + 5.588238 * frac(float(FrameCount) * 0.61803399);
+    float ign = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+    return (ign - 0.5) * DitherStrength / 255.0;
+}
+
+// HDR-path dither: relative (~perceptually uniform for PQ) temporal + spatial
+// noise to mask residual quantization / DSC artifacts on the 10-bit PQ scanout.
+// Tiny at 10-bit; amplitude scales with DitherStrength (~0.1% per unit).
+float3 HdrDither(float3 c, float2 vpos)
+{
+    if (!EnableDither || DitherStrength <= 0.0)
+        return c;
+    // Per-channel noise: R/G/B must be decorrelated to dither a *chroma* residual.
+    // A single shared value would only dither luminance and leave color fringes.
+    float2 p = vpos + 5.588238 * frac(float(FrameCount) * 0.61803399);
+    float3 ign;
+    ign.r = frac(52.9829189 * frac(dot(p,                       float2(0.06711056, 0.00583715))));
+    ign.g = frac(52.9829189 * frac(dot(p + float2(13.0,  7.0),  float2(0.06711056, 0.00583715))));
+    ign.b = frac(52.9829189 * frac(dot(p + float2(31.0, 17.0),  float2(0.06711056, 0.00583715))));
+    return max(c * (1.0 + (ign - 0.5) * DitherStrength * 0.002), 0.0);
+}
 
 float4 PS_CRTBeamSimulator(float4 vpos : SV_Position, float2 texcoord : TEXCOORD) : SV_Target
 {
@@ -319,12 +422,22 @@ float4 PS_CRTBeamSimulator(float4 vpos : SV_Position, float2 texcoord : TEXCOORD
         {
             // Brightness-matched original (same gain as the sim's time average).
             float3 orig = Srgb2Linear(GetPixelFromOrigFrame(texcoord, crtHzCounter, crtHzCounter)) * RuntimeGainVsBlur;
-            return float4(saturate(Linear2Srgb(orig)), 1.0);
+#if GAMESCOPE_RESHADE_HDR_OUTPUT
+            return float4(HdrDither(orig * (GAMESCOPE_SDR_ON_HDR_NITS / 80.0), vpos.xy), 1.0);
+#else
+            return float4(saturate(Linear2Srgb(orig) + DitherLSB(vpos.xy)), 1.0);
+#endif
         }
     }
 
     float3 color = GetPixelFromSimulatedCRT(texcoord, crtRasterPos, crtHzCounter, framesPerHz);
-    return float4(saturate(color), 1.0);
+#if GAMESCOPE_RESHADE_HDR_OUTPUT
+    // scRGB-linear output: 1.0 = 80 nits. Put SDR-range content at the configured
+    // SDR-on-HDR brightness; fp16 RT + 10-bit PQ scanout removes the 8-bit seams.
+    return float4(HdrDither(color * (GAMESCOPE_SDR_ON_HDR_NITS / 80.0), vpos.xy), 1.0);
+#else
+    return float4(saturate(color + DitherLSB(vpos.xy)), 1.0); // SDR path: unchanged
+#endif
 }
 
 //------------------------------------------------------------------------------
