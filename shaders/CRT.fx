@@ -59,6 +59,13 @@ uniform float CustomRefreshRate <
     ui_label = "Custom Refresh Rate";
 > = 480.0;
 
+uniform float SimulatedRefreshRate <
+    ui_type = "drag";
+    ui_min = 50.0; ui_max = 240.0; ui_step = 1.0;
+    ui_label = "Simulated CRT Refresh";
+    ui_tooltip = "CRT refresh rate to emulate (Hz). Lower = more sub-frames per cycle and the classic ~60Hz CRT look but more flicker; higher = less flicker, fewer sub-frames. Rounds to a whole number of display frames per cycle to stay seamless.";
+> = 60.0;
+
 //------------------------------------------------------------------------------
 // gamescope-provided sources
 
@@ -170,11 +177,15 @@ float GetRefreshRate()
     }
 }
 
-// Frames per simulated 60 Hz CRT cycle, after the optional LCD anti-retention
-// nudge. Used by every pass so beam phase and history-bank boundaries agree.
+// Frames per simulated CRT cycle = display refresh / emulated CRT refresh, after
+// the optional LCD anti-retention nudge. Used by every pass so beam phase and
+// history-bank boundaries agree.
 float GetFramesPerHz()
 {
-    float fph = GetRefreshRate() / 60.0;
+    // Round to a whole number of frames per cycle so the beam windows tile
+    // exactly (a non-integer ratio leaves a slowly crawling seam); clamp to >=2
+    // so there are at least two sub-frames for the beam to roll across.
+    float fph = max(2.0, round(GetRefreshRate() / SimulatedRefreshRate));
 
     // Reference does this whenever LCD_ANTI_RETENTION is on; we also gate it on
     // LCD display types so it's a no-op on OLED, where it would only turn a clean
